@@ -1,8 +1,6 @@
-"""Tests for the JWKS endpoint, the /auth endpoint and the server entry point."""
+"""Tests for the JWKS endpoint, JWT issuing on /auth and the server entry point."""
 
 import base64
-import sqlite3
-from contextlib import closing
 
 import jwt
 import pytest
@@ -11,10 +9,11 @@ from fastapi.testclient import TestClient
 
 from jwks_server import main as main_module
 from jwks_server.app import create_app
-from jwks_server.db import DB_FILENAME, KeyDatabase
+from jwks_server.crypto import ENV_VAR
+from jwks_server.db import DB_FILENAME, Database
 from jwks_server.keys import to_jwk
 
-from .conftest import count_rows
+from .conftest import count_rows, fetch_all
 
 
 def _public_key_from_jwk(jwk: dict):
@@ -112,16 +111,16 @@ def test_repeated_requests_do_not_add_keys(db, client):
     assert count_rows(db) == 2
 
 
-def test_keys_persist_across_server_restart(tmp_path, clock):
+def test_keys_persist_across_server_restart(tmp_path, clock, cipher):
     path = tmp_path / "restart.db"
-    first = TestClient(create_app(KeyDatabase(path), clock))
+    first = TestClient(create_app(Database(path, cipher), clock))
     kids_before = _jwks_kids(first)
     token_kid = jwt.get_unverified_header(first.post("/auth").text)["kid"]
 
-    second = TestClient(create_app(KeyDatabase(path), clock))  # "restart"
+    second = TestClient(create_app(Database(path, cipher), clock))  # "restart"
     assert _jwks_kids(second) == kids_before
     assert jwt.get_unverified_header(second.post("/auth").text)["kid"] == token_kid
-    assert count_rows(KeyDatabase(path)) == 2
+    assert count_rows(Database(path, cipher)) == 2
 
 
 def test_new_valid_key_is_created_once_the_old_one_expires(db, client, clock):
@@ -136,11 +135,11 @@ def test_new_valid_key_is_created_once_the_old_one_expires(db, client, clock):
     assert count_rows(db) == 3
 
 
-def test_private_keys_are_stored_in_the_database_file(db, client):
-    with closing(sqlite3.connect(db.path)) as conn:
-        pems = [row[0] for row in conn.execute("SELECT key FROM keys")]
-    assert len(pems) == 2
-    assert all(bytes(p).startswith(b"-----BEGIN RSA PRIVATE KEY-----") for p in pems)
+def test_private_keys_are_stored_encrypted_in_the_database_file(db, client):
+    rows = fetch_all(db, "SELECT key FROM keys")
+    assert len(rows) == 2
+    for (blob,) in rows:
+        assert b"PRIVATE KEY" not in bytes(blob)  # no plaintext PEM on disk
 
 
 def test_wrong_methods_return_405(client):
@@ -156,7 +155,16 @@ def test_unknown_path_returns_404(client):
 def test_main_creates_db_in_cwd_and_starts_server(tmp_path, monkeypatch):
     calls = {}
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(ENV_VAR, "main-test-secret")
     monkeypatch.setattr(main_module.uvicorn, "run", lambda app, **kw: calls.update(app=app, **kw))
     main_module.main()
     assert (tmp_path / DB_FILENAME).exists()
     assert calls["port"] == 8080 and calls["host"] == "127.0.0.1"
+
+
+def test_main_exits_with_message_when_not_my_key_is_missing(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv(ENV_VAR, raising=False)
+    monkeypatch.setattr(main_module.uvicorn, "run", lambda *a, **k: pytest.fail("must not serve"))
+    with pytest.raises(SystemExit, match=ENV_VAR):
+        main_module.main()
