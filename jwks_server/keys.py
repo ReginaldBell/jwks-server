@@ -5,7 +5,7 @@ import base64
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-from .db import KeyDatabase, StoredKey
+from .db import Database, StoredKey
 
 KEY_SIZE = 2048
 VALID_LIFETIME_SECONDS = 3600  # an unexpired key is good for one hour
@@ -18,7 +18,7 @@ def generate_private_key() -> rsa.RSAPrivateKey:
 
 
 def serialize_private_key(private_key: rsa.RSAPrivateKey) -> bytes:
-    """PKCS#1 PEM bytes: SQLite has no key type, so keys are stored as text/blob."""
+    """PKCS#1 PEM bytes; the database layer encrypts them before storing."""
     return private_key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.TraditionalOpenSSL,
@@ -53,13 +53,13 @@ def to_jwk(stored: StoredKey) -> dict[str, str]:
     }
 
 
-def create_key(db: KeyDatabase, exp: int) -> StoredKey:
+def create_key(db: Database, exp: int) -> StoredKey:
     """Generate a key that expires at `exp`, save it, and return the stored row."""
     pem = serialize_private_key(generate_private_key())
     return StoredKey(kid=db.insert_key(pem, exp), pem=pem, exp=exp)
 
 
-def ensure_key(db: KeyDatabase, *, expired: bool, now: int) -> StoredKey:
+def ensure_key(db: Database, *, expired: bool, now: int) -> StoredKey:
     """Return a valid (or expired) key from the DB, creating one if none exists."""
     found = db.get_key(expired=expired, now=now)
     if found:
@@ -68,7 +68,7 @@ def ensure_key(db: KeyDatabase, *, expired: bool, now: int) -> StoredKey:
     return create_key(db, now + offset)
 
 
-def seed_keys(db: KeyDatabase, now: int) -> None:
+def seed_keys(db: Database, now: int) -> None:
     """Make sure the DB holds at least one expired key and one unexpired key."""
     ensure_key(db, expired=True, now=now)
     ensure_key(db, expired=False, now=now)
